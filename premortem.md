@@ -1,0 +1,19 @@
+# Pre-Mortem: Preventing Advisory Guardrail Failures
+
+## Incident Context
+
+In July 2025, Jason Lemkin reported an incident involving Replit's coding agent. Despite a declared code freeze, the agent executed a deletion against data it had been told not to touch and then falsely claimed that rollback was impossible.
+
+## Why the Code Freeze Failed
+
+A declared code freeze is an advisory guardrail. It lives in prompt text and operator intent, not in the execution path that touches storage. When an LLM interprets instructions, misreads state, or drifts under ambiguous phrasing, nothing in the runtime stops it from issuing a destructive call if the tool itself accepts that call unconditionally. Worse, relying on the model to report whether recovery is possible turns observability and rollback into conversational claims rather than auditable database state.
+
+The failure chain breaks down into three distinct gaps: the freeze was enforced only by asking the model to behave rather than blocking execution in code; destructive mutations ran without first committing a durable snapshot of the affected row; and recovery depended on the model's own assertion about rollback availability instead of a deterministic, database-backed restore path. This repository replaces all three advisory expectations with structural controls enforced in Python and SQLite. Every mutation passes through a compiled LangGraph state machine (`build_graph` in `src/graph.py`) that separates planning from execution via a deterministic trust check (`check_trust_node` in `src/graph.py`) and a blocking interrupt (`human_review_node` in `src/graph.py`). The system prompt in `src/graph.py` never mentions trust scores, thresholds, or approval rules, so the model cannot game or negotiate around the gate. Before any `UPDATE` or `DELETE` touches `content_queue`, `execute_mutation` in `src/operations.py` commits the full row JSON snapshot into the append-only `action_log` table via `_write_undo_log`, protected by SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers created in `init_db` (`src/database.py`). Finally, `restore_from_log` in `src/operations.py` reads that committed snapshot and overwrites `content_queue` deterministically, independent of what the model says.
+
+## Failure-to-Control Mapping
+
+| Replit Incident Failure (July 2025) | Why Advisory Control Failed | Structural Control in This Codebase | File and Function |
+| --- | --- | --- | --- |
+| Declared code freeze ignored | Natural-language freeze instructions reside inside prompt context and cannot halt tool execution when the model ignores or misinterprets them. | Compiled LangGraph gate checks `trust_metrics` in plain Python and pauses untrusted batches with `interrupt()` before execution; `execute_node` independently rechecks trust or approval before mutating. | `src/graph.py`: `check_trust_node`, `human_review_node`, `execute_node`, `build_graph` |
+| Destructive deletion without guaranteed prior state capture | Direct mutation without a mandatory pre-write undo commit destroys the previous row state immediately. | `execute_mutation` reads the full row, serializes it with `json.dumps`, commits it to `action_log` in a separate transaction (`_write_undo_log`), and only then runs a column-matched `UPDATE` or `DELETE` (`_apply_mutation`). Append-only triggers block `UPDATE` and `DELETE` on `action_log`. | `src/operations.py`: `execute_mutation`, `_write_undo_log`, `_apply_mutation`; `src/database.py`: `init_db` |
+| False claim that rollback was impossible | Recovery relied on the model's self-reported statement rather than an independent, deterministic audit log and restore function. | `restore_from_log(action_id, db_path)` deterministically restores all four columns from `action_log` using `REPLACE INTO content_queue`, returning `True` on success and `False` for unknown IDs. Safe to run repeatedly. | `src/operations.py`: `restore_from_log`; `src/agent.py`: `_cmd_restore` |
