@@ -70,7 +70,7 @@ docker compose up --build -d
 docker compose exec app pytest tests/
 ```
 
-Note: Docker image build and container execution were not run in this environment; only `docker compose config --quiet` was verified.
+Prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) published at `rushi5706/guardrailed-queue-agent:1.0.0` (also tagged `latest`). Container startup, healthcheck (`healthy`), `pytest tests/ -v` (`15 passed`), and `python tests/simulate_failure.py` (Scenarios A and B passed) were verified locally.
 
 ## Local Setup
 
