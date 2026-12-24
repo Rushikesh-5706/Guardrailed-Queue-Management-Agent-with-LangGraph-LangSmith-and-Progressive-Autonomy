@@ -42,6 +42,12 @@ BEFORE DELETE ON action_log
 BEGIN
     SELECT RAISE(ABORT, 'action_log is append-only: DELETE is prohibited');
 END;
+CREATE TRIGGER IF NOT EXISTS prevent_action_log_replace
+BEFORE INSERT ON action_log
+WHEN EXISTS (SELECT 1 FROM action_log WHERE action_id = NEW.action_id)
+BEGIN
+    SELECT RAISE(ABORT, 'action_log is append-only: REPLACE is prohibited');
+END;
 """
 
 
