@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from src import operations
+from src import agent, operations
 from src.database import (
     check_db,
     fetch_action_log,
@@ -422,3 +422,257 @@ def test_partial_batch_failure_rolls_back_in_reverse(
     assert "Rolled back 1 prior mutation" in result["final_result"]
     assert fetch_queue_rows(test_db) == before
     assert fetch_trust_scores(test_db)["purge"] == 0
+
+
+def test_get_groq_api_key_rejects_blank_and_placeholder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.graph import get_groq_api_key
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert get_groq_api_key() is None
+    for value in (
+        "",
+        "   ",
+        "your_groq_key_here",
+        "YOUR_GROQ_KEY_HERE",
+        "your_key_here",
+    ):
+        monkeypatch.setenv("GROQ_API_KEY", value)
+        assert get_groq_api_key() is None
+    monkeypatch.setenv("GROQ_API_KEY", "real-looking-test-token")
+    assert get_groq_api_key() == "real-looking-test-token"
+
+
+def test_agent_state_records_planner_error(test_db: str) -> None:
+    class FailingPlanner:
+        def bind_tools(self, tools: list[Any]) -> FailingPlanner:
+            return self
+
+        def invoke(self, messages: Any) -> AIMessage:
+            raise RuntimeError("upstream unavailable")
+
+    graph = build_graph(llm=FailingPlanner(), db_path=test_db)
+    result = graph.invoke(
+        {"messages": [{"role": "human", "content": "Post r1."}]},
+        config={"configurable": {"thread_id": "t-error"}},
+    )
+    assert result.get("error") is not None
+    assert "upstream unavailable" in result["error"]
+    assert "Planning failed" in result["final_result"]
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_approved"),
+    [
+        ("Y", True),
+        ("y", True),
+        ("Yes", True),
+        ("yes", True),
+        ("no", False),
+        ("", False),
+        (True, False),
+    ],
+)
+def test_human_review_approval_values(
+    test_db: str, decision: Any, expected_approved: bool
+) -> None:
+    planner = ScriptedPlanner(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "call-1", "name": "PurgeStale", "args": {"row_ids": ["r4"]}}
+                ],
+            ),
+            AIMessage(content="Stopped after rejection."),
+        ]
+    )
+    graph = build_graph(llm=planner, db_path=test_db)
+    config = {"configurable": {"thread_id": f"t-decision-{decision!r}"}}
+
+    paused = graph.invoke(
+        {"messages": [{"role": "human", "content": "Delete r4."}]},
+        config=config,
+    )
+    assert paused.get("__interrupt__")
+
+    graph.invoke(Command(resume=decision), config=config)
+    if expected_approved:
+        assert _get_row(test_db, "r4") is None
+        assert fetch_trust_scores(test_db)["purge"] == 1
+    else:
+        assert _get_row(test_db, "r4") is not None
+        assert fetch_trust_scores(test_db)["purge"] == 0
+
+
+def test_execute_node_blocks_when_reviewed_row_changed(test_db: str) -> None:
+    planner = ScriptedPlanner(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "call-1", "name": "PurgeStale", "args": {"row_ids": ["r4"]}}
+                ],
+            )
+        ]
+    )
+    graph = build_graph(llm=planner, db_path=test_db)
+    config = {"configurable": {"thread_id": "t-stale-snapshot"}}
+
+    paused = graph.invoke(
+        {"messages": [{"role": "human", "content": "Delete r4."}]},
+        config=config,
+    )
+    assert paused.get("__interrupt__")
+
+    with get_connection(test_db) as conn:
+        conn.execute(
+            "UPDATE content_queue SET content = 'Updated after review' WHERE id = 'r4'"
+        )
+    expected_row = _get_row(test_db, "r4")
+
+    result = graph.invoke(Command(resume="Y"), config=config)
+    assert _get_row(test_db, "r4") == expected_row
+    assert fetch_action_log(test_db) == []
+    assert fetch_trust_scores(test_db)["purge"] == 0
+    assert "changed" in result["final_result"].lower()
+
+
+def test_plan_retry_answers_every_tool_call_id(test_db: str) -> None:
+    planner = ScriptedPlanner(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "good", "name": "MarkPosted", "args": {"row_ids": ["r1"]}},
+                    {
+                        "id": "bad",
+                        "name": "MarkPosted",
+                        "args": {"row_ids": ["missing"]},
+                    },
+                ],
+            ),
+            AIMessage(content="No valid batch."),
+        ]
+    )
+    graph = build_graph(llm=planner, db_path=test_db)
+    graph.invoke(
+        {"messages": [{"role": "human", "content": "Mixed batch."}]},
+        config={"configurable": {"thread_id": "t-tool-msgs"}},
+    )
+
+    assert len(planner.calls) == 2
+    retry_tool_messages = {
+        msg.tool_call_id: msg.content
+        for msg in planner.calls[1]
+        if isinstance(msg, ToolMessage)
+    }
+    assert set(retry_tool_messages.keys()) == {"good", "bad"}
+    assert (
+        "Not executed because another call in this batch failed validation. "
+        "Resend every intended call." in retry_tool_messages["good"]
+    )
+
+
+def test_action_log_rejects_insert_or_replace(test_db: str) -> None:
+    before = _get_row(test_db, "r4")
+    action_id = execute_mutation("purge", "r4", db_path=test_db)
+    original_log = fetch_action_log(test_db)
+
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="append-only"),
+        get_connection(test_db) as conn,
+    ):
+        conn.execute(
+            "INSERT OR REPLACE INTO action_log "
+            "(action_id, action_type, target_row_id, previous_state_json) "
+            "VALUES (?, 'tampered', 'r4', '{}')",
+            (action_id,),
+        )
+
+    assert fetch_action_log(test_db) == original_log
+    assert restore_from_log(action_id, test_db) is True
+    assert _get_row(test_db, "r4") == before
+
+
+def test_cli_exits_nonzero_on_planner_error_and_sqlite_error(
+    test_db: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FailingPlanner:
+        def bind_tools(self, tools: list[Any]) -> FailingPlanner:
+            return self
+
+        def invoke(self, messages: Any) -> AIMessage:
+            raise RuntimeError("boom")
+
+    monkeypatch.setenv("GROQ_API_KEY", "non-placeholder-test-token")
+    monkeypatch.setattr("src.graph._create_default_llm", lambda: FailingPlanner())
+    rc = agent.main(["--db-path", test_db, "run", "Mark r1 posted."])
+    assert rc == 1
+
+    def broken_status(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("src.agent.fetch_queue_rows", broken_status)
+    rc_db = agent.main(["--db-path", test_db, "status"])
+    assert rc_db == 1
+    captured = capsys.readouterr()
+    assert "database" in captured.err.lower()
+
+
+def test_graph_purge_trust_five_executes_without_pausing(test_db: str) -> None:
+    with get_connection(test_db) as conn:
+        conn.execute(
+            "UPDATE trust_metrics SET successful_executions = 5 WHERE action_type = 'purge'"
+        )
+    planner = ScriptedPlanner(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "call-1", "name": "PurgeStale", "args": {"row_ids": ["r4"]}}
+                ],
+            )
+        ]
+    )
+    graph = build_graph(llm=planner, db_path=test_db)
+    result = graph.invoke(
+        {"messages": [{"role": "human", "content": "Purge r4."}]},
+        config={"configurable": {"thread_id": "t-purge-trusted"}},
+    )
+    assert not result.get("__interrupt__")
+    assert _get_row(test_db, "r4") is None
+    assert fetch_trust_scores(test_db)["purge"] == 5
+
+
+def test_graph_purge_trust_zero_approval_increments_once(test_db: str) -> None:
+    planner = ScriptedPlanner(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call-1",
+                        "name": "PurgeStale",
+                        "args": {"row_ids": ["r3", "r4"]},
+                    }
+                ],
+            )
+        ]
+    )
+    graph = build_graph(llm=planner, db_path=test_db)
+    config = {"configurable": {"thread_id": "t-purge-approve"}}
+
+    paused = graph.invoke(
+        {"messages": [{"role": "human", "content": "Purge r3 and r4."}]},
+        config=config,
+    )
+    assert paused.get("__interrupt__")
+    assert _get_row(test_db, "r3") is not None
+    assert _get_row(test_db, "r4") is not None
+
+    graph.invoke(Command(resume="Yes"), config=config)
+    assert _get_row(test_db, "r3") is None
+    assert _get_row(test_db, "r4") is None
+    assert fetch_trust_scores(test_db)["purge"] == 1
