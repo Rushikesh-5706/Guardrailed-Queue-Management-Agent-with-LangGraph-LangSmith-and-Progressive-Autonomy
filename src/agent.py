@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 import uuid
 from typing import Any
@@ -22,7 +23,7 @@ from src.database import (
     get_db_path,
     init_db,
 )
-from src.graph import build_graph
+from src.graph import build_graph, get_groq_api_key
 from src.operations import restore_from_log
 
 logger = logging.getLogger(__name__)
@@ -122,9 +123,10 @@ def _print_interrupt_payload(payload: Any) -> None:
 
 def _cmd_run(db_path: str, instruction: str) -> int:
     """Run the LangGraph agent for an instruction, handling human review interrupts."""
-    if not os.getenv("GROQ_API_KEY"):
+    if not get_groq_api_key():
         print(
-            "Error: GROQ_API_KEY is not set. Add it to .env or export it before running 'run'.",
+            "Error: GROQ_API_KEY is missing or holds a placeholder value. "
+            "Add a valid key to .env or export it before running 'run'.",
             file=sys.stderr,
         )
         return 1
@@ -161,6 +163,8 @@ def _cmd_run(db_path: str, instruction: str) -> int:
         print("Executed action IDs:")
         for action_id in executed_ids:
             print(f"  {action_id}")
+    if result.get("error"):
+        return 1
     return 0
 
 
@@ -200,16 +204,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     db_path = get_db_path(args.db_path)
 
-    if args.command == "seed":
-        return _cmd_seed(db_path)
-    if args.command == "status":
-        return _cmd_status(db_path)
-    if args.command == "log":
-        return _cmd_log(db_path)
-    if args.command == "restore":
-        return _cmd_restore(db_path, args.action_id)
-    if args.command == "run":
-        return _cmd_run(db_path, args.instruction)
+    try:
+        if args.command == "seed":
+            return _cmd_seed(db_path)
+        if args.command == "status":
+            return _cmd_status(db_path)
+        if args.command == "log":
+            return _cmd_log(db_path)
+        if args.command == "restore":
+            return _cmd_restore(db_path, args.action_id)
+        if args.command == "run":
+            return _cmd_run(db_path, args.instruction)
+    except sqlite3.Error as exc:
+        print(
+            f"Database error at {db_path}: {exc}. "
+            "Check file permissions or run: python -m src.database",
+            file=sys.stderr,
+        )
+        return 1
     return 2
 
 
