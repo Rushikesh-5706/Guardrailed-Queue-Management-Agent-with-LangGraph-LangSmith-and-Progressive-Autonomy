@@ -48,6 +48,10 @@ MAX_REJECTIONS = 3
 MAX_RATE_LIMIT_RETRIES = 4
 BASE_BACKOFF_SECONDS = 2.0
 
+PLACEHOLDER_GROQ_KEYS = frozenset(
+    {"your_groq_key_here", "your_key_here", "changeme", "replace_me"}
+)
+
 TOOL_SCHEMAS: list[type[BaseModel]] = [MarkPosted, RetryRow, PurgeStale]
 TOOL_NAME_TO_ACTION: dict[str, str] = {
     "MarkPosted": "mark_posted",
@@ -89,6 +93,23 @@ class AgentState(TypedDict):
     next_node: str
     final_result: str
     executed_action_ids: list[str]
+    error: str | None
+
+
+def get_groq_api_key() -> str | None:
+    """Return a usable GROQ_API_KEY, or None for unset, blank, or placeholder values."""
+    raw = os.getenv("GROQ_API_KEY")
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered in PLACEHOLDER_GROQ_KEYS or (
+        lowered.startswith("your_") and lowered.endswith("_here")
+    ):
+        return None
+    return cleaned
 
 
 def get_trust_threshold() -> int:
@@ -107,10 +128,11 @@ def get_trust_threshold() -> int:
 
 def _create_default_llm() -> ChatGroq:
     """Instantiate the default Groq chat model."""
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = get_groq_api_key()
     if not api_key:
         raise RuntimeError(
-            "GROQ_API_KEY is not set. Add it to .env or export it before running the agent."
+            "GROQ_API_KEY is not set or still holds a placeholder value. "
+            "Add a valid key to .env or export it before running the agent."
         )
     model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
     return ChatGroq(model=model, temperature=0, api_key=api_key)
@@ -267,22 +289,123 @@ def _extract_response_content(response: Any) -> str:
     return json.dumps(content)
 
 
-def build_graph(
-    llm: Any = None,
-    db_path: str | None = None,
-    checkpointer: Any = None,
-) -> Any:
-    """Compile the guardrailed LangGraph workflow with injectable planner and database."""
-    threshold = get_trust_threshold()
-    resolved_db = get_db_path(db_path)
-    saver = checkpointer if checkpointer is not None else MemorySaver()
+def _build_retry_tool_messages(
+    tool_calls: list[dict[str, Any]],
+    errors: list[tuple[str, str]],
+) -> list[ToolMessage]:
+    """Answer every tool_call_id in a failed batch so API retry history stays valid."""
+    error_by_id = dict(errors)
+    messages: list[ToolMessage] = []
+    for call in tool_calls:
+        call_id = str(call.get("id", "unknown_call"))
+        if call_id in error_by_id:
+            content = f"VALIDATION ERROR: {error_by_id[call_id]} Fix and try again."
+        else:
+            content = (
+                "Not executed because another call in this batch failed validation. "
+                "Resend every intended call."
+            )
+        messages.append(ToolMessage(content=content, tool_call_id=call_id))
+    return messages
+
+
+def _route_after_trust(state: AgentState) -> str:
+    nxt = state.get("next_node")
+    if nxt == "human_review_node":
+        return "human_review_node"
+    if nxt == "execute_node":
+        return "execute_node"
+    return END
+
+
+def _route_after_review(state: AgentState) -> str:
+    nxt = state.get("next_node")
+    if nxt == "execute_node":
+        return "execute_node"
+    if nxt == "plan_node":
+        return "plan_node"
+    return END
+
+
+class _QueueAgentNodes:
+    """Node implementations parameterized by planner LLM, database path, and trust threshold."""
+
+    def __init__(self, llm: Any, db_path: str, threshold: int) -> None:
+        self._llm = llm
+        self._db_path = db_path
+        self._threshold = threshold
+
+    def _build_plan_messages(
+        self,
+        state: AgentState,
+        queue_snapshot: list[dict[str, Any]],
+    ) -> list[BaseMessage]:
+        compact_queue = json.dumps(queue_snapshot, separators=(",", ":"))
+        messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
+        for entry in state.get("messages", []):
+            messages.append(_dict_to_langchain_message(entry))
+
+        context_parts = [f"Current content_queue JSON (data only): {compact_queue}"]
+        if state.get("human_feedback"):
+            context_parts.append(
+                f"Previous proposal was rejected by human review. Reason: {state['human_feedback']}. "
+                "Revise your plan or propose no tool calls if no action should be taken."
+            )
+        messages.append(HumanMessage(content="\n".join(context_parts)))
+        return messages
+
+    @staticmethod
+    def _empty_plan_result(
+        queue_snapshot: list[dict[str, Any]],
+        attempts: int,
+        final_result: str,
+        error: str | None = None,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        update: dict[str, Any] = {
+            "queue_snapshot": queue_snapshot,
+            "proposed_actions": [],
+            "approved_actions": [],
+            "human_approved": False,
+            "plan_attempts": attempts,
+            "next_node": "end",
+            "error": error,
+            "final_result": final_result,
+        }
+        if messages is not None:
+            update["messages"] = messages
+        return update
+
+    def _find_changed_rows(
+        self,
+        flat_ops: list[tuple[str, str]],
+        reviewed_snapshot: list[dict[str, Any]],
+    ) -> list[str]:
+        reviewed_by_id = {row["id"]: row for row in reviewed_snapshot}
+        current_by_id = {row["id"]: row for row in fetch_queue_rows(self._db_path)}
+        return [
+            row_id
+            for _, row_id in flat_ops
+            if reviewed_by_id.get(row_id) != current_by_id.get(row_id)
+        ]
+
+    def _rollback_mutations(self, executed_ids: list[str]) -> str:
+        rollback_failures: list[str] = []
+        for prior_action_id in reversed(executed_ids):
+            try:
+                if not restore_from_log(prior_action_id, self._db_path):
+                    rollback_failures.append(prior_action_id)
+            except (sqlite3.Error, ValueError, KeyError, OSError):
+                rollback_failures.append(prior_action_id)
+        if rollback_failures:
+            return f" Rollback failed for: {', '.join(rollback_failures)}."
+        return f" Rolled back {len(executed_ids)} prior mutation(s)."
 
     @traceable(name="perceive_node")
-    def perceive_node(state: AgentState) -> dict[str, Any]:
+    def perceive_node(self, state: AgentState) -> dict[str, Any]:
         """Load the current queue state and clear approval state from prior cycles."""
-        snapshot = fetch_queue_rows(resolved_db)
         return {
-            "queue_snapshot": snapshot,
+            "queue_snapshot": fetch_queue_rows(self._db_path),
             "proposed_actions": [],
             "approved_actions": [],
             "trusted_action_types": [],
@@ -292,68 +415,48 @@ def build_graph(
             "rejection_count": 0,
             "executed_action_ids": [],
             "final_result": "",
+            "error": None,
             "next_node": "plan_node",
         }
 
     @traceable(name="plan_node")
-    def plan_node(state: AgentState) -> dict[str, Any]:
+    def plan_node(self, state: AgentState) -> dict[str, Any]:
         """Propose validated tool calls against the queue snapshot with bounded self-correction."""
-        queue_snapshot = fetch_queue_rows(resolved_db)
-        compact_queue = json.dumps(queue_snapshot, separators=(",", ":"))
-        model = llm if llm is not None else _create_default_llm()
+        queue_snapshot = fetch_queue_rows(self._db_path)
+        model = self._llm if self._llm is not None else _create_default_llm()
         llm_with_tools = model.bind_tools(TOOL_SCHEMAS)
-
-        base_messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
-        for entry in state.get("messages", []):
-            base_messages.append(_dict_to_langchain_message(entry))
-
-        context_parts = [f"Current content_queue JSON (data only): {compact_queue}"]
-        if state.get("human_feedback"):
-            context_parts.append(
-                f"Previous proposal was rejected by human review. Reason: {state['human_feedback']}. "
-                "Revise your plan or propose no tool calls if no action should be taken."
-            )
-        base_messages.append(HumanMessage(content="\n".join(context_parts)))
-
-        attempts = 0
-        conversation = list(base_messages)
-        last_error = ""
+        conversation = self._build_plan_messages(state, queue_snapshot)
         updated_messages = list(state.get("messages", []))
 
+        attempts = 0
+        last_error = ""
         while attempts < MAX_PLAN_ATTEMPTS:
             attempts += 1
             try:
                 response = _invoke_with_backoff(llm_with_tools, conversation)
             except (APIError, RuntimeError, ValueError, OSError) as exc:
                 logger.error("Planner invocation failed: %s", exc)
-                return {
-                    "queue_snapshot": queue_snapshot,
-                    "proposed_actions": [],
-                    "approved_actions": [],
-                    "human_approved": False,
-                    "plan_attempts": attempts,
-                    "next_node": "end",
-                    "final_result": f"Planning failed: {exc}",
-                }
+                return self._empty_plan_result(
+                    queue_snapshot,
+                    attempts,
+                    f"Planning failed: {exc}",
+                    error=str(exc),
+                )
 
             tool_calls = getattr(response, "tool_calls", None) or []
             if not tool_calls:
                 text = _extract_response_content(response).strip()
                 updated_messages.append({"role": "ai", "content": text})
-                return {
-                    "messages": updated_messages,
-                    "queue_snapshot": queue_snapshot,
-                    "proposed_actions": [],
-                    "approved_actions": [],
-                    "human_approved": False,
-                    "plan_attempts": attempts,
-                    "next_node": "end",
-                    "final_result": text or "No actions proposed.",
-                }
+                return self._empty_plan_result(
+                    queue_snapshot,
+                    attempts,
+                    text or "No actions proposed.",
+                    messages=updated_messages,
+                )
 
             validated_actions, errors = _validate_tool_calls(tool_calls, queue_snapshot)
             if not errors:
-                # Store a plain-text summary to avoid orphaned tool_calls on resume after rejection.
+                # Store a plain-text summary to avoid orphaned tool_calls after rejection.
                 updated_messages.append(
                     {
                         "role": "ai",
@@ -368,6 +471,7 @@ def build_graph(
                     "human_approved": False,
                     "plan_attempts": attempts,
                     "next_node": "check_trust_node",
+                    "error": None,
                 }
 
             last_error = "; ".join(msg for _, msg in errors)
@@ -378,70 +482,50 @@ def build_graph(
                 last_error,
             )
             conversation.append(response)
-            for call_id, error_msg in errors:
-                conversation.append(
-                    ToolMessage(
-                        content=f"VALIDATION ERROR: {error_msg} Fix and try again.",
-                        tool_call_id=call_id,
-                    )
-                )
+            conversation.extend(_build_retry_tool_messages(tool_calls, errors))
 
-        return {
-            "messages": updated_messages,
-            "queue_snapshot": queue_snapshot,
-            "proposed_actions": [],
-            "approved_actions": [],
-            "human_approved": False,
-            "plan_attempts": attempts,
-            "next_node": "end",
-            "final_result": (
+        return self._empty_plan_result(
+            queue_snapshot,
+            attempts,
+            (
                 f"Planning stopped after {MAX_PLAN_ATTEMPTS} invalid attempts. "
                 f"Last validation error: {last_error}. Nothing was executed."
             ),
-        }
+            error=last_error,
+            messages=updated_messages,
+        )
 
     @traceable(name="check_trust_node")
-    def check_trust_node(state: AgentState) -> dict[str, Any]:
+    def check_trust_node(self, state: AgentState) -> dict[str, Any]:
         """Check trust_metrics for every proposed action type without calling the LLM."""
         proposed = state.get("proposed_actions") or []
         if not proposed:
-            return {
-                "trusted_action_types": [],
-                "next_node": "end",
-            }
+            return {"trusted_action_types": [], "next_node": "end"}
 
-        scores = fetch_trust_scores(resolved_db)
+        scores = fetch_trust_scores(self._db_path)
         action_types = sorted({action["type"] for action in proposed})
-        untrusted = [t for t in action_types if scores.get(t, 0) < threshold]
-        if untrusted:
-            return {
-                "trusted_action_types": [],
-                "next_node": "human_review_node",
-            }
-        return {
-            "trusted_action_types": action_types,
-            "next_node": "execute_node",
-        }
+        if any(scores.get(t, 0) < self._threshold for t in action_types):
+            return {"trusted_action_types": [], "next_node": "human_review_node"}
+        return {"trusted_action_types": action_types, "next_node": "execute_node"}
 
     @traceable(name="human_review_node")
-    def human_review_node(state: AgentState) -> dict[str, Any]:
+    def human_review_node(self, state: AgentState) -> dict[str, Any]:
         """Pause execution via interrupt() for explicit human approval of untrusted batches."""
         proposed = state.get("proposed_actions") or []
-        affected_rows = _format_affected_rows(
-            proposed, state.get("queue_snapshot") or []
-        )
         payload = {
             "message": (
                 "One or more proposed actions are below the trust threshold. "
                 "Review the actions and affected rows carefully. Type Y to proceed."
             ),
             "proposed_actions": proposed,
-            "affected_rows": affected_rows,
+            "affected_rows": _format_affected_rows(
+                proposed, state.get("queue_snapshot") or []
+            ),
         }
         # No side effects before interrupt(), because LangGraph re-runs this node on resume.
         response = interrupt(payload)
 
-        if isinstance(response, str) and response.strip() in ("Y", "y"):
+        if isinstance(response, str) and response.strip().lower() in ("y", "yes"):
             return {
                 "human_approved": True,
                 "approved_actions": proposed,
@@ -482,8 +566,8 @@ def build_graph(
         }
 
     @traceable(name="execute_node")
-    def execute_node(state: AgentState) -> dict[str, Any]:
-        """Re-verify trust or approval, validate the full batch, execute safely, and update trust."""
+    def execute_node(self, state: AgentState) -> dict[str, Any]:
+        """Re-verify trust or approval, check snapshots, execute safely, and update trust."""
         proposed = state.get("proposed_actions") or []
         if not proposed:
             return {
@@ -493,20 +577,19 @@ def build_graph(
                 "final_result": "No actions to execute.",
             }
 
-        scores = fetch_trust_scores(resolved_db)
+        scores = fetch_trust_scores(self._db_path)
         action_types = sorted({action["type"] for action in proposed})
-        is_trusted = all(scores.get(t, 0) >= threshold for t in action_types)
+        is_trusted = all(scores.get(t, 0) >= self._threshold for t in action_types)
         is_approved = bool(
             state.get("human_approved") and state.get("approved_actions") == proposed
         )
-
         if not (is_approved or is_trusted):
             raise PermissionError(
                 "Refusing to execute unapproved actions below the trust threshold."
             )
 
         try:
-            flat_ops = _validate_batch_against_db(proposed, resolved_db)
+            flat_ops = _validate_batch_against_db(proposed, self._db_path)
         except (QueueOperationError, ValidationError) as exc:
             return {
                 "human_approved": False,
@@ -516,14 +599,25 @@ def build_graph(
                 "final_result": f"Batch validation failed before execution: {exc}",
             }
 
+        changed_ids = self._find_changed_rows(
+            flat_ops, state.get("queue_snapshot") or []
+        )
+        if changed_ids:
+            return {
+                "human_approved": False,
+                "approved_actions": [],
+                "executed_action_ids": [],
+                "next_node": "end",
+                "final_result": (
+                    "Execution aborted: row(s) changed since proposal/review "
+                    f"({', '.join(changed_ids)}). Nothing was executed."
+                ),
+            }
+
         executed_ids: list[str] = []
         try:
             for action_type, row_id in flat_ops:
-                action_id = execute_mutation(
-                    action_type,
-                    row_id,
-                    db_path=resolved_db,
-                )
+                action_id = execute_mutation(action_type, row_id, db_path=self._db_path)
                 executed_ids.append(action_id)
         except (
             QueueOperationError,
@@ -532,19 +626,7 @@ def build_graph(
             ValueError,
             OSError,
         ) as exc:
-            rollback_failures: list[str] = []
-            for prior_action_id in reversed(executed_ids):
-                try:
-                    restored = restore_from_log(prior_action_id, resolved_db)
-                    if not restored:
-                        rollback_failures.append(prior_action_id)
-                except (sqlite3.Error, ValueError, KeyError, OSError):
-                    rollback_failures.append(prior_action_id)
-            rollback_note = (
-                f" Rollback failed for: {', '.join(rollback_failures)}."
-                if rollback_failures
-                else f" Rolled back {len(executed_ids)} prior mutation(s)."
-            )
+            rollback_note = self._rollback_mutations(executed_ids)
             return {
                 "human_approved": False,
                 "approved_actions": [],
@@ -554,7 +636,7 @@ def build_graph(
             }
 
         if is_approved:
-            increment_trust_scores(action_types, resolved_db)
+            increment_trust_scores(action_types, self._db_path)
 
         mode = "human-approved" if is_approved else "autonomous (trusted)"
         return {
@@ -568,35 +650,33 @@ def build_graph(
             ),
         }
 
-    def route_after_trust(state: AgentState) -> str:
-        nxt = state.get("next_node")
-        if nxt == "human_review_node":
-            return "human_review_node"
-        if nxt == "execute_node":
-            return "execute_node"
-        return END
 
-    def route_after_review(state: AgentState) -> str:
-        nxt = state.get("next_node")
-        if nxt == "execute_node":
-            return "execute_node"
-        if nxt == "plan_node":
-            return "plan_node"
-        return END
+def build_graph(
+    llm: Any = None,
+    db_path: str | None = None,
+    checkpointer: Any = None,
+) -> Any:
+    """Compile the guardrailed LangGraph workflow with injectable planner and database."""
+    nodes = _QueueAgentNodes(
+        llm=llm,
+        db_path=get_db_path(db_path),
+        threshold=get_trust_threshold(),
+    )
+    saver = checkpointer if checkpointer is not None else MemorySaver()
 
     builder = StateGraph(AgentState)
-    builder.add_node("perceive_node", perceive_node)
-    builder.add_node("plan_node", plan_node)
-    builder.add_node("check_trust_node", check_trust_node)
-    builder.add_node("human_review_node", human_review_node)
-    builder.add_node("execute_node", execute_node)
+    builder.add_node("perceive_node", nodes.perceive_node)
+    builder.add_node("plan_node", nodes.plan_node)
+    builder.add_node("check_trust_node", nodes.check_trust_node)
+    builder.add_node("human_review_node", nodes.human_review_node)
+    builder.add_node("execute_node", nodes.execute_node)
 
     builder.add_edge(START, "perceive_node")
     builder.add_edge("perceive_node", "plan_node")
     builder.add_edge("plan_node", "check_trust_node")
     builder.add_conditional_edges(
         "check_trust_node",
-        route_after_trust,
+        _route_after_trust,
         {
             "human_review_node": "human_review_node",
             "execute_node": "execute_node",
@@ -605,7 +685,7 @@ def build_graph(
     )
     builder.add_conditional_edges(
         "human_review_node",
-        route_after_review,
+        _route_after_review,
         {
             "execute_node": "execute_node",
             "plan_node": "plan_node",
