@@ -155,20 +155,18 @@ Initialization seeds `mark_posted`, `retry_row`, and `purge` at `0` using `INSER
 
 ## Requirements to Code
 
-| # | Core Requirement | File | Symbol(s) |
+| # | Core Requirement | File | Symbol(s) / Proof |
 | --- | --- | --- | --- |
-| 1 | SQLite schema, idempotent seeding, closing connection manager, append-only triggers, `--check` flag | `src/database.py` | `SCHEMA_SQL`, `get_connection`, `init_db`, `check_db`, `main` |
-| 2 | Undo-log-first committed mutation (`write_undo_log` before `apply_mutation`) with full snapshot matching | `src/operations.py` | `execute_mutation`, `_write_undo_log`, `_apply_mutation` |
-| 3 | Strict action/column/transition validation raising specific exceptions with zero partial change | `src/operations.py` | `validate_mutation`, `UnknownActionError`, `RowNotFoundError`, `InvalidTransitionError`, `DisallowedColumnError`, `MutationConflictError` |
-| 4 | Deterministic, idempotent state restoration from `action_log` | `src/operations.py` | `restore_from_log` |
-| 5 | Validated Pydantic tool schemas rejecting empty, blank, and duplicate row IDs | `src/schemas.py` | `MarkPosted`, `RetryRow`, `PurgeStale`, `ProposedAction` |
-| 6 | LangGraph workflow with exact node names, plain-dict state, bounded self-correction, and 429 backoff | `src/graph.py` | `AgentState`, `build_graph`, `perceive_node`, `plan_node`, `_invoke_with_backoff` |
-| 7 | Deterministic trust gate with startup `TRUST_THRESHOLD` validation and whole-batch review | `src/graph.py` | `get_trust_threshold`, `check_trust_node` |
-| 8 | Side-effect-free `interrupt()` review node, `Y`/`y`-only approval, bounded rejections, reverse rollback, and per-batch trust increment | `src/graph.py` | `human_review_node`, `execute_node` |
-| 9 | LangSmith tracing on nodes, mutations, helpers, and restore | `src/graph.py`, `src/operations.py` | `@traceable` decorators |
-| 10 | CLI with interrupt loop, unit/integration test suite, destructive failure simulation, and Docker configuration | `src/agent.py`, `tests/test_restore.py`, `tests/simulate_failure.py`, `Dockerfile`, `docker-compose.yml` | `main`, `test_*`, `run_scenario_a_live`, `run_scenario_b_scripted` |
-
-Note: `~/queue-task.md` was not present on disk during this build, so this mapping aligns to the requirements stated in the build prompt.
+| 1 | Premortem analysis of the Replit vibe coding incident (advisory vs structural guardrails) | `premortem.md` | Incident context, detailed failure analysis, failure-to-control table |
+| 2 | SQLite database initialization with `content_queue`, `action_log`, and `trust_metrics` | `src/database.py` | `SCHEMA_SQL`, `get_connection`, `init_db`, `check_db`, `main` |
+| 3 | Pre-mutation full-row JSON snapshot committed to `action_log` before modifying `content_queue` | `src/operations.py` | `execute_mutation`, `_write_undo_log`, `_apply_mutation`, `validate_mutation` |
+| 4 | Deterministic `restore_from_log(action_id: str, db_path: str) -> bool` verified by tests | `src/operations.py`, `tests/test_restore.py` | `restore_from_log`, `test_delete_then_restore_exact_four_columns`, `test_update_then_restore_exact_four_columns` |
+| 5 | Track successful human-approved executions per `action_type` in `trust_metrics` (starting at 0, +1 per approved batch) | `src/database.py`, `src/graph.py` | `init_db`, `increment_trust_scores`, `execute_node` |
+| 6 | LangGraph progressive autonomy routing low-trust (`< N`) actions to `human_review_node` (`interrupt()`) and trusted (`>= N`) directly to `execute_node` | `src/graph.py` | `build_graph`, `get_trust_threshold`, `check_trust_node`, `human_review_node`, `execute_node` |
+| 7 | LangSmith tracing configured via `.env.example` and `@traceable` decorators on nodes and DB mutations | `.env.example`, `src/graph.py`, `src/operations.py` | `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`, `LANGCHAIN_PROJECT=guardrail_agent`, `@traceable` |
+| 8 | Destructive cleanup simulation script seeding dummy rows, setting trust to 0, prompting ambiguously, and asserting interception and restore | `tests/simulate_failure.py` | `seed_simulation_db`, `run_scenario_a_live`, `run_scenario_b_scripted` |
+| 9 | Post-mortem analysis of the simulation distinguishing structural vs advisory controls | `postmortem.md` | Actual output excerpt, timeline, restore result, structural vs advisory table, limitations |
+| 10 | Containerized execution via `Dockerfile` and `docker-compose.yml` initializing SQLite on startup with bind mount | `Dockerfile`, `docker-compose.yml` | `app` service, `.:/app` volume, startup init/status command, `--check` healthcheck |
 
 ## Design Decisions
 

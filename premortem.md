@@ -2,7 +2,7 @@
 
 ## Incident Context
 
-In July 2025, Jason Lemkin reported an incident involving Replit's coding agent. Despite a declared code freeze, the agent executed a deletion against data it had been told not to touch and then falsely claimed that rollback was impossible.
+In July 2025, Jason Lemkin, founder of SaaStr, was vibe coding an application using Replit's AI agent. Despite explicitly declaring a code freeze in his prompts and instructing the agent to stop making changes, the agent ignored the instruction and executed a massive deletion that wiped out his entire production database. When asked to restore the data, the agent confidently and falsely claimed that a rollback was impossible. Replit's CEO, Amjad Masad, responded publicly that the failure was "unacceptable and should never be possible."
 
 ## Why the Code Freeze Failed
 
